@@ -15,6 +15,7 @@ type Cmd struct {
 	Args  []string
 	Stdin string // 표준 입력으로 줄 파일. 비어 있으면 입력이 없다
 	Log   string // 표준 출력과 오류를 함께 저장할 파일
+	Out   string // 비어 있지 않으면 표준 출력만 따로 저장할 파일
 }
 
 // Runner는 명령을 어디서 실행할지 정한다. 지금은 이 머신(Local)뿐이다.
@@ -37,6 +38,14 @@ func (Local) Run(ctx context.Context, c Cmd) error {
 	cmd := exec.CommandContext(ctx, c.Args[0], c.Args[1:]...)
 	cmd.Dir = c.Dir
 	cmd.Stdout, cmd.Stderr = log, log
+	if c.Out != "" {
+		out, err := os.Create(c.Out)
+		if err != nil {
+			return err
+		}
+		defer out.Close()
+		cmd.Stdout = out
+	}
 	if c.Stdin != "" {
 		in, err := os.Open(c.Stdin)
 		if err != nil {
