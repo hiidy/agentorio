@@ -1,0 +1,32 @@
+{
+  "type": "object",
+  "properties": {
+    "summary": {"type": "string"},
+    "category": {"type": "string", "enum": ["docs", "tests", "bugfix", "refactor", "feature", "other"]},
+    "confidence": {"type": "integer", "minimum": 0, "maximum": 10},
+    "checks": {
+      "type": "object",
+      "properties": {
+        "hard_to_reverse": {"type": "boolean"},
+        "interface_change": {"type": "boolean"},
+        "untested_behavior": {"type": "boolean"},
+        "tests_weakened": {"type": "boolean"},
+        "arbitrary_decision": {"type": "boolean"}
+      },
+      "required": ["hard_to_reverse", "interface_change", "untested_behavior", "tests_weakened", "arbitrary_decision"]
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "file": {"type": "string"},
+          "problem": {"type": "string"},
+          "fix": {"type": "string"}
+        },
+        "required": ["file", "problem", "fix"]
+      }
+    }
+  },
+  "required": ["summary", "category", "confidence", "checks", "findings"]
+}
