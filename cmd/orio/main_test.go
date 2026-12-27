@@ -22,7 +22,13 @@ func setup(t *testing.T, agent string) string {
 		t.Setenv("GIT_"+who+"_EMAIL", "test@example.com")
 	}
 	dir := t.TempDir()
-	worker, _ := json.Marshal(map[string]any{"worker": []string{"sh", "-c", agent}})
+	reviewer := `echo '{"status":"SUCCESS","structured_output":{"summary":"요약","category":"bugfix","confidence":9,` +
+		`"checks":{"hard_to_reverse":false,"interface_change":false,"untested_behavior":false,"tests_weakened":false,` +
+		`"arbitrary_decision":false},"findings":[]}}'`
+	worker, _ := json.Marshal(map[string]any{
+		"worker": []string{"sh", "-c", agent}, "reviewer": []string{"sh", "-c", reviewer, "{prompt}"},
+		"risky": []string{"b.txt"},
+	})
 	cmd := exec.Command("sh", "-c", `git init -q -b main && mkdir tasks &&
 		printf '# T1: 제목\nverify: grep -q two a.txt\n\n본문\n' > tasks/T1.md &&
 		cat > agentorio.json && echo one > a.txt && git add . && git commit -qm init`)
@@ -62,6 +68,32 @@ func TestRunAndClean(t *testing.T) {
 	}
 }
 
+func TestInboxAcceptReject(t *testing.T) {
+	dir := setup(t, "echo two > a.txt; cat >> b.txt")
+	code, out, _ := exec1(t, dir, "run", "T1")
+	if code != 8 || !strings.Contains(out, "b.txt") || !strings.Contains(out, "orio accept T1") {
+		t.Fatalf("code=%d\n%s", code, out)
+	}
+	if code, out, _ := exec1(t, dir, "inbox"); code != 0 || !strings.Contains(out, "확인할 작업 1개") {
+		t.Errorf("code=%d\n%s", code, out)
+	}
+	if code, _, _ := exec1(t, dir, "reject", "T1", "이름을 바꿔 주세요", "--json"); code != 8 {
+		t.Errorf("reject: code=%d", code)
+	}
+	if code, out, msg := exec1(t, dir, "accept", "T1"); code != 0 || !strings.Contains(out, "git merge") {
+		t.Errorf("accept: code=%d %s%s", code, out, msg)
+	}
+	if code, out, _ := exec1(t, dir, "inbox"); code != 0 || !strings.Contains(out, "확인할 작업 0개") || !strings.Contains(out, "승인됨") {
+		t.Errorf("code=%d\n%s", code, out)
+	}
+	if code, _, msg := exec1(t, dir, "clean", "T1", "--force"); code != 0 {
+		t.Errorf("clean: code=%d %s", code, msg)
+	}
+	if _, out, _ := exec1(t, dir, "inbox", "--json"); strings.TrimSpace(out) != "[]" {
+		t.Errorf("지운 작업이 남음: %s", out)
+	}
+}
+
 func TestFailureReport(t *testing.T) {
 	dir := setup(t, "echo 완료했습니다")
 	code, out, _ := exec1(t, dir, "run", "T1")
@@ -71,7 +103,8 @@ func TestFailureReport(t *testing.T) {
 }
 
 func TestUsageErrors(t *testing.T) {
-	for _, args := range [][]string{{}, {"nope"}, {"run"}, {"run", "T1", "T2"}, {"run", "T1", "--force"}} {
+	for _, args := range [][]string{{}, {"nope"}, {"run"}, {"run", "T1", "T2"}, {"run", "T1", "--force"},
+		{"reject", "T1"}, {"reject", "T1", " "}, {"accept"}, {"inbox", "T1"}} {
 		if code, _, _ := exec1(t, t.TempDir(), args...); code != 2 {
 			t.Errorf("%v: code = %d, want 2", args, code)
 		}
@@ -81,7 +114,7 @@ func TestUsageErrors(t *testing.T) {
 // 새 Status를 추가하고 종료 코드를 빠뜨리면 여기서 드러난다.
 func TestExitCodesAreDistinct(t *testing.T) {
 	seen := map[int]run.Status{}
-	for _, s := range []run.Status{run.Passed, run.AgentFailed, run.NoChange, run.VerifyFailed, run.TimedOut, run.Violation} {
+	for _, s := range []run.Status{run.Passed, run.AgentFailed, run.NoChange, run.VerifyFailed, run.TimedOut, run.Violation, run.NeedsHuman} {
 		code, ok := exitCodes[s]
 		if prev, dup := seen[code]; !ok || dup {
 			t.Errorf("%s: code=%d ok=%v, %s와 겹침", s, code, ok, prev)

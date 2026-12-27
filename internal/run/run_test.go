@@ -4,6 +4,7 @@ package run
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -15,6 +16,8 @@ import (
 	"github.com/hiidy/agentorio/internal/config"
 	"github.com/hiidy/agentorio/internal/proc"
 	"github.com/hiidy/agentorio/internal/repo"
+	"github.com/hiidy/agentorio/internal/review"
+	"github.com/hiidy/agentorio/internal/store"
 	"github.com/hiidy/agentorio/internal/task"
 )
 
@@ -41,6 +44,35 @@ func newRepo(t *testing.T) repo.Repo {
 	return r
 }
 
+// verdict는 가짜 리뷰어의 답변을 만든다.
+func verdict(confidence int, problems ...string) string {
+	v := review.Verdict{Summary: "요약", Category: "bugfix", Confidence: confidence, Findings: []review.Finding{}}
+	for _, p := range problems {
+		v.Findings = append(v.Findings, review.Finding{File: "a.txt", Problem: p})
+	}
+	data, _ := json.Marshal(map[string]any{"status": "SUCCESS", "structured_output": v})
+	return string(data)
+}
+
+func newEnv(t *testing.T, c config.Config) Env {
+	t.Helper()
+	r := newRepo(t)
+	if err := r.InitState(); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(r.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	if c.Timeout == 0 {
+		c.Timeout = time.Minute
+	}
+	return Env{Repo: r, Config: c, Store: st, Runner: proc.Local{}, Progress: func(s string) { t.Log(s) }}
+}
+
+func sh(script string) []string { return []string{"sh", "-c", script} }
+
 // 가짜 에이전트는 셸 스크립트다. 진짜 에이전트처럼 worktree 안에서 실행된다.
 func TestTaskVerdicts(t *testing.T) {
 	tests := map[string]struct {
@@ -66,12 +98,11 @@ func TestTaskVerdicts(t *testing.T) {
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			r := newRepo(t)
-			if tt.timeout == 0 {
-				tt.timeout = time.Minute
-			}
-			c := config.Config{Worker: []string{"sh", "-c", tt.agent}, Timeout: tt.timeout, Protected: []string{"ci.yml"}}
-			res, err := Task(t.Context(), r, c, task.Task{ID: "T1", Title: "제목", Verify: tt.verify, Body: "본문"}, proc.Local{})
+			e := newEnv(t, config.Config{
+				Worker: sh(tt.agent), Reviewer: sh("echo '" + verdict(9) + "'"),
+				Timeout: tt.timeout, Protected: []string{"ci.yml"},
+			})
+			res, err := e.Start(t.Context(), task.Task{ID: "T1", Title: "제목", Verify: tt.verify, Body: "본문"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -84,7 +115,7 @@ func TestTaskVerdicts(t *testing.T) {
 			if _, err := os.Stat(res.Log); err != nil {
 				t.Errorf("로그가 없음: %v", err)
 			}
-			if head, _ := repo.Head(r.Root); head != res.Base {
+			if head, _ := repo.Head(e.Repo.Root); head != res.Base {
 				t.Errorf("원래 브랜치가 움직임: %s", head)
 			}
 			if tt.want == Passed && (res.Files != 1 || res.Added != 1 || res.Deleted != 1) {
@@ -94,41 +125,156 @@ func TestTaskVerdicts(t *testing.T) {
 	}
 }
 
-func TestPromptReachesAgent(t *testing.T) {
-	r := newRepo(t)
-	c := config.Config{Worker: []string{"sh", "-c", "cat > got.md"}, Timeout: time.Minute}
-	tk := task.Task{ID: "T1", Title: "제목", Verify: "go test ./x", Body: "401을 반환한다"}
-	tk.Verify = "test -s got.md"
-	res, err := Task(t.Context(), r, c, tk, proc.Local{})
-	if err != nil || res.Status != Passed {
-		t.Fatalf("%+v, %v", res, err)
-	}
-	got, err := os.ReadFile(filepath.Join(res.Worktree, "got.md"))
+var fixIt = task.Task{ID: "T1", Title: "제목", Verify: "grep -q two a.txt", Body: "a.txt에 two를 쓴다"}
+
+func start(t *testing.T, e Env, tk task.Task, want Status) Result {
+	t.Helper()
+	res, err := e.Start(t.Context(), tk)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"T1: 제목", tk.Body, tk.Verify} {
-		if !strings.Contains(string(got), want) {
-			t.Errorf("프롬프트에 %q가 없음", want)
-		}
+	if res.Status != want {
+		t.Fatalf("status = %s (%s), want %s", res.Status, res.Reason, want)
+	}
+	return res
+}
+
+// 리뷰어의 지적이 같은 세션의 구현 에이전트에게 전해지고, 고친 커밋을 다시 리뷰한다.
+func TestFindingGoesBackToSameSession(t *testing.T) {
+	e := newEnv(t, config.Config{
+		Worker: sh("echo two > a.txt; echo {session} > session.txt"),
+		Resume: sh("grep -q 빈칸이_남음 && test {session} = $(cat session.txt) && echo fixed >> a.txt"),
+		Reviewer: []string{"sh", "-c", `test -s "$1" && case "$2" in *"+fixed"*) echo '` + verdict(9) + `';; *"+two"*) echo '` +
+			verdict(9, "빈칸이_남음") + `';; esac`, "sh", "{schema}", "{prompt}"},
+	})
+	res := start(t, e, fixIt, Passed)
+	if res.Rounds != 1 || len(res.Review.Findings) != 0 {
+		t.Errorf("%+v", res)
+	}
+	st, err := e.Store.Get("T1")
+	if err != nil || st.Stage != store.Approved || st.Attempts != 2 {
+		t.Errorf("%+v, %v", st, err)
+	}
+	if _, err := os.Stat(e.Repo.Worktree("T1") + ".review"); err == nil {
+		t.Error("리뷰용 worktree가 남음")
+	}
+}
+
+func TestVerifyFailureGoesBack(t *testing.T) {
+	// resume이 없으면 작업 내용과 지적을 함께 주고 처음부터 다시 실행한다.
+	e := newEnv(t, config.Config{
+		Worker:   sh("cat > p.md; if grep -q 결과_42 p.md && grep -q '## 규칙' p.md; then echo two > a.txt; else echo 1 > a.txt; fi; rm p.md"),
+		Reviewer: sh("echo '" + verdict(9) + "'"),
+	})
+	tk := fixIt
+	tk.Verify = "echo 결과_$((40+2)); echo 부산물 > junk.txt; grep -q two a.txt"
+	res := start(t, e, tk, Passed)
+	if res.Rounds != 1 || res.Files != 1 {
+		t.Errorf("verify의 부산물이 커밋에 섞였거나 되돌리지 않음: %+v", res)
+	}
+}
+
+func TestStopsAfterMaxRounds(t *testing.T) {
+	e := newEnv(t, config.Config{
+		Worker: sh("echo two >> a.txt"), Reviewer: sh("echo '" + verdict(9, "문제") + "'"),
+	})
+	res := start(t, e, fixIt, NeedsHuman)
+	if res.Rounds != MaxRounds || !strings.Contains(res.Reason, "남았습니다") {
+		t.Errorf("%+v", res)
+	}
+
+	e = newEnv(t, config.Config{Worker: sh("echo x >> a.txt")})
+	if res := start(t, e, fixIt, VerifyFailed); res.Rounds != MaxRounds {
+		t.Errorf("%+v", res)
+	}
+}
+
+func TestReviewProblemsNeedHuman(t *testing.T) {
+	for name, tt := range map[string]struct {
+		reviewer []string
+		worker   string
+		why      string
+	}{
+		"리뷰어 끔":       {nil, "echo two > a.txt", "껐습니다"},
+		"리뷰어 오류":      {sh("echo '" + verdict(9) + "'; exit 1"), "echo two > a.txt", "오류로"},
+		"리뷰어 시간 초과":   {sh("sleep 60"), "echo two > a.txt", "끝나지 않았"},
+		"말로만 승인":      {sh("echo 문제없습니다"), "echo two > a.txt", "JSON"},
+		"판정 빠진 성공":    {sh(`echo '{"status":"SUCCESS"}'`), "echo two > a.txt", "structured_output"},
+		"리뷰 중 브랜치 변경": {sh("git update-ref refs/heads/task/T1 HEAD~1; echo '" + verdict(9) + "'"), "echo two > a.txt", "브랜치가 바뀌었"},
+		"너무 큰 변경":     {sh("echo '" + verdict(9) + "'"), "(echo two; seq 20000) > a.txt", "너무 큽니다"},
+		"지적 무시":       {sh("echo '" + verdict(9, "문제") + "'"), "echo two > a.txt", "아무것도 바꾸지"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, config.Config{Worker: sh(tt.worker), Reviewer: tt.reviewer, Timeout: 2 * time.Second})
+			if res := start(t, e, fixIt, NeedsHuman); !strings.Contains(res.Reason, tt.why) {
+				t.Errorf("reason = %q, %q가 들어 있어야 함", res.Reason, tt.why)
+			}
+		})
+	}
+}
+
+func TestAcceptAndReject(t *testing.T) {
+	e := newEnv(t, config.Config{
+		Worker: sh("echo two > a.txt"), Resume: sh("grep -q 세_줄로 && echo three >> a.txt"),
+		Reviewer: sh("echo '" + verdict(9) + "'"),
+	})
+	tk := fixIt
+	tk.Human = true
+	first := start(t, e, tk, NeedsHuman)
+
+	second, err := e.Reject(t.Context(), tk, "세_줄로 써 주세요")
+	if err != nil || second.Status != NeedsHuman || second.Commit == first.Commit {
+		t.Fatalf("%+v, %v", second, err)
+	}
+
+	// 확인한 뒤에 바뀐 것은 승인되면 안 된다.
+	extra := filepath.Join(second.Worktree, "extra.txt")
+	if err := os.WriteFile(extra, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Accept("T1"); err == nil || !strings.Contains(err.Error(), "바뀌었습니다") {
+		t.Errorf("err = %v", err)
+	}
+	if err := os.Remove(extra); err != nil {
+		t.Fatal(err)
+	}
+	got, err := e.Accept("T1")
+	if err != nil || got.Status != Passed || got.Commit != second.Commit {
+		t.Fatalf("%+v, %v", got, err)
+	}
+	if _, err := e.Accept("T1"); err == nil {
+		t.Error("두 번 승인됨")
+	}
+	if _, err := e.Accept("T9"); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestAcceptRefusesFailedWork(t *testing.T) {
+	e := newEnv(t, config.Config{Worker: sh("echo x >> a.txt")})
+	start(t, e, fixIt, VerifyFailed)
+	if _, err := e.Accept("T1"); err == nil {
+		t.Error("verify가 실패한 작업이 승인됨")
 	}
 }
 
 func TestInfrastructureErrors(t *testing.T) {
-	r := newRepo(t)
-	tk := task.Task{ID: "T1", Title: "제목", Verify: "true", Body: "본문"}
-	c := config.Config{Worker: []string{"no-such-agent"}, Timeout: time.Minute}
-	if _, err := Task(t.Context(), r, c, tk, proc.Local{}); err == nil || !strings.Contains(err.Error(), "worker") {
+	e := newEnv(t, config.Config{Worker: []string{"no-such-agent"}})
+	if _, err := e.Start(t.Context(), fixIt); err == nil || !strings.Contains(err.Error(), "worker") {
 		t.Errorf("err = %v", err)
 	}
-	if _, err := os.Stat(r.Worktree("T1")); err == nil {
+	if e.Repo.Exists("T1") {
 		t.Error("실행하지 못했는데 worktree가 남음")
 	}
 
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	c.Worker = []string{"sh", "-c", "sleep 60"}
-	if _, err := Task(ctx, r, c, tk, proc.Local{}); !errors.Is(err, context.Canceled) {
+	e.Config = config.Config{Worker: sh("sleep 60"), Resume: sh("echo two > a.txt"), Timeout: time.Minute}
+	stop, abort := context.WithCancel(t.Context())
+	time.AfterFunc(time.Second, abort)
+	if _, err := e.Start(stop, fixIt); !errors.Is(err, context.Canceled) {
 		t.Errorf("err = %v, 취소는 판정이 아니라 오류여야 함", err)
+	}
+	// 중단된 작업은 사람이 이어 갈 수 있다.
+	if res, err := e.Reject(t.Context(), fixIt, "계속"); err != nil || res.Status != NeedsHuman {
+		t.Errorf("%+v, %v", res, err)
 	}
 }

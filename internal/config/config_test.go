@@ -3,7 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
-	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -25,18 +25,28 @@ func TestLoad(t *testing.T) {
 	}
 
 	c, err = Load(write(t, `{"worker":["codex","exec","-"],"timeout":"5m","protected":["ci/"]}`))
-	want := Config{Worker: []string{"codex", "exec", "-"}, Timeout: 5 * time.Minute, Protected: []string{"ci/"}}
-	if err != nil || !reflect.DeepEqual(c, want) {
-		t.Errorf("got %+v, %v\nwant %+v", c, err, want)
+	if err != nil || !slices.Equal(c.Worker, []string{"codex", "exec", "-"}) || c.Timeout != 5*time.Minute || !slices.Equal(c.Protected, []string{"ci/"}) {
+		t.Errorf("got %+v, %v", c, err)
+	}
+	if c.Resume != nil {
+		t.Errorf("worker를 바꿨는데 Claude의 resume이 남음: %v", c.Resume)
+	}
+
+	c, err = Load(write(t, `{"reviewer":[],"risky":["core/"]}`))
+	if err != nil || len(c.Reviewer) != 0 || !slices.Contains(c.Risky, "core/") || !slices.Contains(c.Risky, "go.mod") {
+		t.Errorf("got %+v, %v", c, err)
 	}
 }
 
 func TestLoadErrors(t *testing.T) {
 	for src, want := range map[string]string{
-		`{"wroker":["x"]}`:  "wroker",
-		`{"worker":[]}`:     "worker가 비어",
-		`{"timeout":"30"}`:  "timeout",
-		`{"timeout":"-1m"}`: "timeout",
+		`{"wroker":["x"]}`: "wroker",
+		`{"worker":[]}`:    "worker가 비어",
+		`{"worker":["claude","--session-id","{session}"]}`: "resume",
+		`{"reviewer":["agy"]}`:                             "{prompt}",
+		`{"risky":["[x"]}`:                                 "risky",
+		`{"timeout":"30"}`:                                 "timeout",
+		`{"timeout":"-1m"}`:                                "timeout",
 	} {
 		if _, err := Load(write(t, src)); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: err = %v, %q가 들어 있어야 함", src, err, want)
