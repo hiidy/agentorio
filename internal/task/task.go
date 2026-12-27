@@ -28,6 +28,7 @@ type Task struct {
 	Title   string
 	Verify  string        // 통과 여부를 정하는 셸 명령
 	Timeout time.Duration // 0이면 설정의 기본값을 쓴다
+	Human   bool          // 리뷰 결과와 관계없이 사람이 확인한다
 	Body    string
 }
 
@@ -85,8 +86,13 @@ func Parse(src string) (Task, error) {
 				return Task{}, fmt.Errorf("timeout %q를 읽을 수 없습니다. '20m'처럼 쓰세요", value)
 			}
 			t.Timeout = d
+		case "review":
+			if value != "human" {
+				return Task{}, fmt.Errorf("review %q를 쓸 수 없습니다. 사람이 꼭 확인하게 하려면 'review: human'으로 쓰고, 아니면 줄을 지우세요", value)
+			}
+			t.Human = true
 		default:
-			return Task{}, fmt.Errorf("%q는 모르는 항목입니다. verify와 timeout만 쓸 수 있습니다", key)
+			return Task{}, fmt.Errorf("%q는 모르는 항목입니다. verify, timeout, review만 쓸 수 있습니다", key)
 		}
 	}
 	if t.Verify == "" {

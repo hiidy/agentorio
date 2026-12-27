@@ -9,13 +9,13 @@ import (
 )
 
 func TestParse(t *testing.T) {
-	got, err := Parse("# T1: 로그인 수정\r\nverify: go test ./... -run 'A:B'\r\ntimeout: 20m\r\n\r\n- 401을 반환한다\r\n\r\n- 범위 밖: 가입\r\n")
+	got, err := Parse("# T1: 로그인 수정\r\nverify: go test ./... -run 'A:B'\r\ntimeout: 20m\r\nreview: human\r\n\r\n- 401을 반환한다\r\n\r\n- 범위 밖: 가입\r\n")
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := Task{
 		ID: "T1", Title: "로그인 수정", Verify: "go test ./... -run 'A:B'",
-		Timeout: 20 * time.Minute, Body: "- 401을 반환한다\n\n- 범위 밖: 가입",
+		Timeout: 20 * time.Minute, Human: true, Body: "- 401을 반환한다\n\n- 범위 밖: 가입",
 	}
 	if got != want {
 		t.Errorf("got  %+v\nwant %+v", got, want)
@@ -31,6 +31,7 @@ func TestParseErrors(t *testing.T) {
 		"떨어진 verify": {"# T1: 제목\n\nverify: true\n\n본문", "verify 줄이 없습니다"},
 		"모르는 항목":     {"# T1: 제목\nverfy: true\n\n본문", "모르는 항목"},
 		"잘못된 시간":     {"# T1: 제목\nverify: true\ntimeout: 20\n\n본문", "timeout"},
+		"잘못된 리뷰":     {"# T1: 제목\nverify: true\nreview: none\n\n본문", "review: human"},
 		"본문 없음":      {"# T1: 제목\nverify: true\n", "본문"},
 	}
 	for name, tt := range tests {
