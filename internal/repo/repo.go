@@ -22,6 +22,7 @@ type Repo struct{ Root string }
 type Change struct {
 	Path           string
 	Added, Deleted int
+	Binary         bool
 }
 
 // Open은 dir이 속한 저장소를 연다.
@@ -46,6 +47,19 @@ func (r Repo) LogDir(id string) string {
 	return filepath.Join(r.Root, StateDir, "logs", id)
 }
 
+// DB는 작업 상태와 메일을 두는 SQLite 파일이다.
+func (r Repo) DB() string { return filepath.Join(r.Root, StateDir, "orio.db") }
+
+// InitState는 상태 디렉터리를 만든다.
+func (r Repo) InitState() error {
+	state := filepath.Join(r.Root, StateDir)
+	if err := os.MkdirAll(state, 0o755); err != nil {
+		return err
+	}
+	// 사용자의 .gitignore를 고치지 않고 상태 디렉터리가 스스로를 무시하게 한다.
+	return os.WriteFile(filepath.Join(state, ".gitignore"), []byte("*\n"), 0o644)
+}
+
 // CheckIdentity는 에이전트를 돌리기 전에 커밋을 만들 수 있는지 확인한다.
 func (r Repo) CheckIdentity() error {
 	if _, err := git(r.Root, "var", "GIT_AUTHOR_IDENT"); err != nil {
@@ -60,24 +74,35 @@ func (r Repo) Create(id string) (base string, err error) {
 	if err != nil {
 		return "", fmt.Errorf("기준으로 삼을 커밋이 없습니다. 먼저 커밋을 하나 만드세요: %w", err)
 	}
-	if r.exists(id) {
+	if r.Exists(id) {
 		return "", fmt.Errorf("%s의 이전 결과가 남아 있습니다. 확인한 뒤 'orio clean %s'로 지우세요", id, id)
 	}
-	state := filepath.Join(r.Root, StateDir)
-	if err := os.MkdirAll(state, 0o755); err != nil {
-		return "", err
-	}
-	// 사용자의 .gitignore를 고치지 않고 상태 디렉터리가 스스로를 무시하게 한다.
-	if err := os.WriteFile(filepath.Join(state, ".gitignore"), []byte("*\n"), 0o644); err != nil {
+	if err := r.InitState(); err != nil {
 		return "", err
 	}
 	_, err = git(r.Root, "worktree", "add", "-q", "-b", Branch(id), r.Worktree(id), base)
 	return base, err
 }
 
+// Snapshot은 commit을 읽는 데 쓰는 일회용 worktree를 만든다. 다 쓰면 remove를 부른다.
+func (r Repo) Snapshot(id, commit string) (dir string, remove func() error, err error) {
+	dir = r.Worktree(id) + ".review" // 작업 ID에는 점을 쓸 수 없어 겹치지 않는다
+	remove = func() error {
+		_, err := git(r.Root, "worktree", "remove", "--force", dir)
+		return err
+	}
+	if isDir(dir) { // 지난번에 중단되어 남은 것
+		if err := remove(); err != nil {
+			return "", nil, err
+		}
+	}
+	_, err = git(r.Root, "worktree", "add", "-q", "--detach", dir, commit)
+	return dir, remove, err
+}
+
 // Remove는 worktree와 브랜치를 지운다. force가 아니면 잃을 작업이 있을 때 거부한다.
 func (r Repo) Remove(id string, force bool) error {
-	if !r.exists(id) {
+	if !r.Exists(id) {
 		return fmt.Errorf("%s의 worktree나 브랜치가 없습니다", id)
 	}
 	wt, branch := r.Worktree(id), Branch(id)
@@ -110,7 +135,8 @@ func (r Repo) Remove(id string, force bool) error {
 	return nil
 }
 
-func (r Repo) exists(id string) bool { return r.hasBranch(id) || isDir(r.Worktree(id)) }
+// Exists는 작업의 worktree나 브랜치가 남아 있는지 알려 준다.
+func (r Repo) Exists(id string) bool { return r.hasBranch(id) || isDir(r.Worktree(id)) }
 
 func (r Repo) hasBranch(id string) bool {
 	_, err := git(r.Root, "show-ref", "--verify", "--quiet", "refs/heads/"+Branch(id))
@@ -138,6 +164,15 @@ func CommitAll(dir, message string) error {
 	return err
 }
 
+// Restore는 dir을 현재 커밋 그대로 되돌린다. .gitignore에 적힌 파일은 남긴다.
+func Restore(dir string) error {
+	if _, err := git(dir, "reset", "-q", "--hard"); err != nil {
+		return err
+	}
+	_, err := git(dir, "clean", "-qfd")
+	return err
+}
+
 // Descends는 head가 base에서 이어진 커밋인지 알려 준다.
 func Descends(dir, base, head string) bool {
 	_, err := git(dir, "merge-base", "--is-ancestor", base, head)
@@ -162,9 +197,14 @@ func Changes(dir, base, head string) ([]Change, error) {
 		}
 		added, _ := strconv.Atoi(f[0]) // 바이너리는 "-"라서 0이 된다
 		deleted, _ := strconv.Atoi(f[1])
-		changes = append(changes, Change{Path: f[2], Added: added, Deleted: deleted})
+		changes = append(changes, Change{Path: f[2], Added: added, Deleted: deleted, Binary: f[0] == "-"})
 	}
 	return changes, nil
+}
+
+// Diff는 base와 head 사이의 변경 내용이다. 사용자 git 설정의 영향을 받지 않는다.
+func Diff(dir, base, head string) (string, error) {
+	return git(dir, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", base, head)
 }
 
 func isDir(path string) bool {
