@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/hiidy/agentorio/internal/config"
 	"github.com/hiidy/agentorio/internal/proc"
@@ -24,6 +26,8 @@ import (
 
 const usage = `사용법:
   orio run <ID> [--json]            tasks/<ID>.md를 맡기고 판정과 리뷰를 거친다
+  orio watch                        진행 상황을 계속 보여 주고 내가 필요하면 알린다
+  orio review                       내가 볼 작업을 하나씩 보고 승인하거나 반려한다
   orio inbox [--json]               내 확인을 기다리는 작업과 나머지 작업을 본다
   orio accept <ID> [--json]         기다리던 작업을 승인한다
   orio reject <ID> "의견" [--json]  의견을 전하고 같은 작업을 다시 맡긴다
@@ -41,15 +45,15 @@ var exitCodes = map[run.Status]int{
 }
 
 // operands는 명령마다 필요한 값의 개수다.
-var operands = map[string]int{"run": 1, "inbox": 0, "accept": 1, "reject": 2, "clean": 1}
+var operands = map[string]int{"run": 1, "watch": 0, "review": 0, "inbox": 0, "accept": 1, "reject": 2, "clean": 1}
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	os.Exit(cli(ctx, ".", os.Args[1:], os.Stdout, os.Stderr))
+	os.Exit(cli(ctx, ".", os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
-func cli(ctx context.Context, dir string, args []string, stdout, stderr io.Writer) int {
+func cli(ctx context.Context, dir string, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprint(stderr, usage)
 		return 2
@@ -68,9 +72,11 @@ func cli(ctx context.Context, dir string, args []string, stdout, stderr io.Write
 	flags.SetOutput(stderr)
 	flags.Usage = func() { fmt.Fprint(stderr, usage) }
 	var asJSON, force bool
-	if name == "clean" {
+	switch name {
+	case "clean":
 		flags.BoolVar(&force, "force", false, "")
-	} else {
+	case "watch", "review":
+	default:
 		flags.BoolVar(&asJSON, "json", false, "")
 	}
 	vals, err := parse(flags, args[1:])
@@ -82,7 +88,7 @@ func cli(ctx context.Context, dir string, args []string, stdout, stderr io.Write
 		return 2
 	}
 
-	code, err := command(ctx, dir, name, vals, asJSON, force, stdout, stderr)
+	code, err := command(ctx, dir, name, vals, asJSON, force, stdin, stdout, stderr)
 	if err != nil {
 		fmt.Fprintln(stderr, "오류:", err)
 		return 1
@@ -104,7 +110,7 @@ func parse(flags *flag.FlagSet, args []string) (vals []string, err error) {
 	}
 }
 
-func command(ctx context.Context, dir, name string, vals []string, asJSON, force bool, stdout, stderr io.Writer) (int, error) {
+func command(ctx context.Context, dir, name string, vals []string, asJSON, force bool, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
 	r, err := repo.Open(dir)
 	if err != nil {
 		return 0, err
@@ -128,8 +134,12 @@ func command(ctx context.Context, dir, name string, vals []string, asJSON, force
 		}
 	}
 	switch name {
+	case "watch":
+		return 0, watch(ctx, stdout, env)
+	case "review":
+		return 0, reviewer{env: env, in: bufio.NewReader(stdin), out: stdout, errOut: stderr}.run(ctx)
 	case "inbox":
-		return 0, inbox(stdout, r, st, asJSON)
+		return 0, inbox(stdout, env, asJSON)
 	case "clean":
 		return 0, clean(stdout, r, st, vals[0], force)
 	}
@@ -171,7 +181,7 @@ func clean(w io.Writer, r repo.Repo, st *store.Store, id string, force bool) err
 		return err
 	}
 	if t.Stage == store.Working && !force {
-		return fmt.Errorf("%s는 진행 중입니다. 실행 중인 orio가 없는 것을 확인하고 --force를 붙이세요", id)
+		return fmt.Errorf("%s는 진행 중입니다. 'orio watch'로 끝나기를 기다리거나, 버리려면 --force를 붙이세요", id)
 	}
 	// worktree를 사람이 먼저 지웠어도 남은 기록은 지울 수 있어야 한다.
 	if r.Exists(id) || t.ID == "" {
@@ -186,47 +196,46 @@ func clean(w io.Writer, r repo.Repo, st *store.Store, id string, force bool) err
 	return nil
 }
 
-func inbox(w io.Writer, r repo.Repo, st *store.Store, asJSON bool) error {
-	tasks, err := st.List()
+func inbox(w io.Writer, env run.Env, asJSON bool) error {
+	reader := boardReader{env: env}
+	b, err := reader.read()
 	if err != nil {
 		return err
 	}
-	type item struct {
-		Task   string          `json:"task"`
-		Stage  store.Stage     `json:"stage"`
-		Result json.RawMessage `json:"result,omitempty"`
-	}
-	items := []item{}
-	for _, t := range tasks {
-		items = append(items, item{t.ID, t.Stage, t.Result})
-	}
 	if asJSON {
-		return writeJSON(w, items)
-	}
-	waiting := 0
-	for _, t := range tasks {
-		if t.Stage == store.Waiting {
-			waiting++
+		type entry struct {
+			Task   string          `json:"task"`
+			Title  string          `json:"title"`
+			Stage  store.Stage     `json:"stage"`
+			Phase  store.Phase     `json:"phase,omitempty"`  // 진행 중일 때만
+			Result json.RawMessage `json:"result,omitempty"` // 판정이 끝났을 때만
 		}
-	}
-	fmt.Fprintf(w, "확인할 작업 %d개\n", waiting)
-	label := map[store.Stage]string{store.Working: "진행 중", store.Approved: "승인됨", store.Failed: "실패"}
-	for i, t := range tasks {
-		var res run.Result
-		if len(t.Result) > 0 {
-			if err := json.Unmarshal(t.Result, &res); err != nil {
-				return fmt.Errorf("%s의 저장된 결과를 읽을 수 없습니다: %w", t.ID, err)
+		entries := []entry{}
+		for _, items := range b {
+			for _, it := range items {
+				e := entry{Task: it.ID, Title: it.res.Title, Stage: it.Stage}
+				if it.group == running {
+					e.Phase = it.Phase
+				} else {
+					e.Result = it.Result
+				}
+				entries = append(entries, e)
 			}
 		}
-		if t.Stage == store.Waiting {
-			fmt.Fprintln(w)
-			report(w, r, res)
-			continue
+		return writeJSON(w, entries)
+	}
+	fmt.Fprintln(w, b.counts())
+	for _, it := range b[toDecide] {
+		fmt.Fprintln(w)
+		report(w, env.Repo, it.res)
+	}
+	b.list(w, stuck, time.Now())
+	for _, g := range []group{toDecide, stuck, toMerge} {
+		for _, it := range b[g] {
+			if err := env.Store.MarkSeen(it.ID); err != nil {
+				return err
+			}
 		}
-		if i == waiting {
-			fmt.Fprintln(w, "\n나머지")
-		}
-		fmt.Fprintf(w, "  %s  %s  %s\n", t.ID, label[t.Stage], res.Title)
 	}
 	return nil
 }
@@ -244,6 +253,21 @@ func report(w io.Writer, r repo.Repo, res run.Result) {
 		}
 		return path
 	}
+	describe(w, res)
+	fmt.Fprintf(w, "  위치  %s\n  로그  %s\n", rel(res.Worktree), rel(res.Log))
+	switch res.Status {
+	case run.Passed:
+		fmt.Fprintf(w, "\n확인: git diff %.12s %.12s\n합치기: git merge %.12s\n", res.Base, res.Commit, res.Commit)
+	case run.NeedsHuman:
+		fmt.Fprintf(w, "\n확인: git diff %.12s %.12s\n승인: orio accept %s\n반려: orio reject %s \"의견\"\n", res.Base, res.Commit, res.Task, res.Task)
+	default:
+		printTail(w, res)
+		fmt.Fprintf(w, "\n이어서 하려면: orio reject %s \"의견\"\n처음부터 하려면: orio clean %s --force && orio run %s\n", res.Task, res.Task, res.Task)
+	}
+}
+
+// describe는 판정, 변경량, 리뷰 결과를 요약한다.
+func describe(w io.Writer, res run.Result) {
 	switch res.Status {
 	case run.Passed:
 		fmt.Fprintf(w, "%s 통과: %s\n", res.Task, res.Title)
@@ -262,16 +286,10 @@ func report(w io.Writer, r repo.Repo, res run.Result) {
 			fmt.Fprintf(w, "        - %s: %s\n", f.File, f.Problem)
 		}
 	}
-	fmt.Fprintf(w, "  위치  %s\n  로그  %s\n", rel(res.Worktree), rel(res.Log))
-	switch res.Status {
-	case run.Passed:
-		fmt.Fprintf(w, "\n확인: git diff %.12s %.12s\n합치기: git merge %.12s\n", res.Base, res.Commit, res.Commit)
-	case run.NeedsHuman:
-		fmt.Fprintf(w, "\n확인: git diff %.12s %.12s\n승인: orio accept %s\n반려: orio reject %s \"의견\"\n", res.Base, res.Commit, res.Task, res.Task)
-	default:
-		if tail := run.Tail(res.Log, 15); tail != "" {
-			fmt.Fprintf(w, "\n로그 마지막 부분:\n%s\n", tail)
-		}
-		fmt.Fprintf(w, "\n이어서 하려면: orio reject %s \"의견\"\n처음부터 하려면: orio clean %s --force && orio run %s\n", res.Task, res.Task, res.Task)
+}
+
+func printTail(w io.Writer, res run.Result) {
+	if tail := run.Tail(res.Log, 15); tail != "" {
+		fmt.Fprintf(w, "\n로그 마지막 부분:\n%s\n", tail)
 	}
 }

@@ -42,8 +42,14 @@ func setup(t *testing.T, agent string) string {
 
 func exec1(t *testing.T, dir string, args ...string) (int, string, string) {
 	t.Helper()
+	return typed(t, dir, "", args...)
+}
+
+// typed는 사람이 input을 입력한 것처럼 실행한다.
+func typed(t *testing.T, dir, input string, args ...string) (int, string, string) {
+	t.Helper()
 	var stdout, stderr bytes.Buffer
-	code := cli(t.Context(), dir, args, &stdout, &stderr)
+	code := cli(t.Context(), dir, args, strings.NewReader(input), &stdout, &stderr)
 	return code, stdout.String(), stderr.String()
 }
 
@@ -74,7 +80,7 @@ func TestInboxAcceptReject(t *testing.T) {
 	if code != 8 || !strings.Contains(out, "b.txt") || !strings.Contains(out, "orio accept T1") {
 		t.Fatalf("code=%d\n%s", code, out)
 	}
-	if code, out, _ := exec1(t, dir, "inbox"); code != 0 || !strings.Contains(out, "확인할 작업 1개") {
+	if code, out, _ := exec1(t, dir, "inbox"); code != 0 || !strings.Contains(out, "확인 1") {
 		t.Errorf("code=%d\n%s", code, out)
 	}
 	if code, _, _ := exec1(t, dir, "reject", "T1", "이름을 바꿔 주세요", "--json"); code != 8 {
@@ -83,7 +89,7 @@ func TestInboxAcceptReject(t *testing.T) {
 	if code, out, msg := exec1(t, dir, "accept", "T1"); code != 0 || !strings.Contains(out, "git merge") {
 		t.Errorf("accept: code=%d %s%s", code, out, msg)
 	}
-	if code, out, _ := exec1(t, dir, "inbox"); code != 0 || !strings.Contains(out, "확인할 작업 0개") || !strings.Contains(out, "승인됨") {
+	if code, out, _ := exec1(t, dir, "inbox"); code != 0 || !strings.Contains(out, "검수 1") || strings.Contains(out, "확인 1") {
 		t.Errorf("code=%d\n%s", code, out)
 	}
 	if code, _, msg := exec1(t, dir, "clean", "T1", "--force"); code != 0 {
@@ -104,7 +110,7 @@ func TestFailureReport(t *testing.T) {
 
 func TestUsageErrors(t *testing.T) {
 	for _, args := range [][]string{{}, {"nope"}, {"run"}, {"run", "T1", "T2"}, {"run", "T1", "--force"},
-		{"reject", "T1"}, {"reject", "T1", " "}, {"accept"}, {"inbox", "T1"}} {
+		{"reject", "T1"}, {"reject", "T1", " "}, {"accept"}, {"inbox", "T1"}, {"watch", "--json"}, {"review", "T1"}} {
 		if code, _, _ := exec1(t, t.TempDir(), args...); code != 2 {
 			t.Errorf("%v: code = %d, want 2", args, code)
 		}
