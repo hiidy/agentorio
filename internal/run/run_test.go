@@ -232,20 +232,23 @@ func TestAcceptAndReject(t *testing.T) {
 	if err := os.WriteFile(extra, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.Accept("T1"); err == nil || !strings.Contains(err.Error(), "바뀌었습니다") {
+	if _, err := e.Accept("T1", ""); err == nil || !strings.Contains(err.Error(), "바뀌었습니다") {
 		t.Errorf("err = %v", err)
 	}
 	if err := os.Remove(extra); err != nil {
 		t.Fatal(err)
 	}
-	got, err := e.Accept("T1")
+	if _, err := e.Accept("T1", first.Commit); err == nil || !strings.Contains(err.Error(), "다시 판정") {
+		t.Errorf("화면에서 본 것과 다른 커밋을 승인함: %v", err)
+	}
+	got, err := e.Accept("T1", second.Commit)
 	if err != nil || got.Status != Passed || got.Commit != second.Commit {
 		t.Fatalf("%+v, %v", got, err)
 	}
-	if _, err := e.Accept("T1"); err == nil {
+	if _, err := e.Accept("T1", ""); err == nil {
 		t.Error("두 번 승인됨")
 	}
-	if _, err := e.Accept("T9"); !errors.Is(err, store.ErrNotFound) {
+	if _, err := e.Accept("T9", ""); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("err = %v", err)
 	}
 }
@@ -253,7 +256,7 @@ func TestAcceptAndReject(t *testing.T) {
 func TestAcceptRefusesFailedWork(t *testing.T) {
 	e := newEnv(t, config.Config{Worker: sh("echo x >> a.txt")})
 	start(t, e, fixIt, VerifyFailed)
-	if _, err := e.Accept("T1"); err == nil {
+	if _, err := e.Accept("T1", ""); err == nil {
 		t.Error("verify가 실패한 작업이 승인됨")
 	}
 }
@@ -275,6 +278,54 @@ func TestInfrastructureErrors(t *testing.T) {
 	}
 	// 중단된 작업은 사람이 이어 갈 수 있다.
 	if res, err := e.Reject(t.Context(), fixIt, "계속"); err != nil || res.Status != NeedsHuman {
+		t.Errorf("%+v, %v", res, err)
+	}
+}
+
+// 진행 중인 작업은 건드리지 않고, 잠금을 쥔 orio가 사라진 작업만 실패로 바꾼다.
+func TestRecover(t *testing.T) {
+	e := newEnv(t, config.Config{Worker: sh("echo two > a.txt"), Resume: sh("echo two > a.txt")})
+	base, err := e.Repo.Create("T1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, _ := json.Marshal(e.blank(fixIt, base, ""))
+	if err := e.Store.Begin("T1", "s", first); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Store.Begin("OLD", "s", nil); err != nil { // 잠금을 쓰기 전의 orio가 만든 작업
+		t.Fatal(err)
+	}
+	stage := func(id string) store.Stage {
+		t.Helper()
+		if err := e.Recover(); err != nil {
+			t.Fatal(err)
+		}
+		st, err := e.Store.Get(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.Stage
+	}
+
+	lock, err := e.acquire("T1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := stage("T1"); got != store.Working {
+		t.Errorf("진행 중인 작업을 %s로 바꿈", got)
+	}
+	if _, err := e.Reject(t.Context(), fixIt, "x"); !errors.Is(err, proc.ErrLocked) {
+		t.Errorf("err = %v, 동시에 두 번 진행하면 안 됨", err)
+	}
+	lock.Release()
+	if got := stage("T1"); got != store.Failed {
+		t.Errorf("중단된 작업이 %s로 남음", got)
+	}
+	if got := stage("OLD"); got != store.Working {
+		t.Errorf("알 수 없는 작업을 %s로 바꿈", got)
+	}
+	if res, err := e.Reject(t.Context(), fixIt, "계속"); err != nil || res.Status != NeedsHuman || res.Base != base {
 		t.Errorf("%+v, %v", res, err)
 	}
 }

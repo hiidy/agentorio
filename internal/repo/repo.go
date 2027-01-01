@@ -50,10 +50,13 @@ func (r Repo) LogDir(id string) string {
 // DB는 작업 상태와 메일을 두는 SQLite 파일이다.
 func (r Repo) DB() string { return filepath.Join(r.Root, StateDir, "orio.db") }
 
+// LockFile은 작업을 진행하는 orio가 잠그는 파일이다.
+func (r Repo) LockFile(id string) string { return filepath.Join(r.Root, StateDir, "locks", id) }
+
 // InitState는 상태 디렉터리를 만든다.
 func (r Repo) InitState() error {
 	state := filepath.Join(r.Root, StateDir)
-	if err := os.MkdirAll(state, 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(state, "locks"), 0o755); err != nil {
 		return err
 	}
 	// 사용자의 .gitignore를 고치지 않고 상태 디렉터리가 스스로를 무시하게 한다.

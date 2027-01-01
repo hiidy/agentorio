@@ -43,6 +43,7 @@ type Env struct {
 	Store    *store.Store
 	Runner   proc.Runner
 	Progress func(string) // 사람에게 보여 줄 진행 상황
+	lock     *proc.Lock   // 진행하는 동안 에이전트와 함께 쥔다
 }
 
 // Start는 새 작업을 만들어 통과하거나, 실패하거나, 사람이 필요할 때까지 진행한다.
@@ -50,6 +51,12 @@ func (e Env) Start(ctx context.Context, t task.Task) (Result, error) {
 	if err := e.check(); err != nil {
 		return Result{}, err
 	}
+	lock, err := e.acquire(t.ID)
+	if err != nil {
+		return Result{}, err
+	}
+	defer lock.Release()
+	e.lock = lock
 	// worktree 없이 상태만 남은 작업은 지난 실행의 흔적이다.
 	if !e.Repo.Exists(t.ID) {
 		if err := e.Store.Delete(t.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
@@ -60,7 +67,11 @@ func (e Env) Start(ctx context.Context, t task.Task) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	if err := e.Store.Begin(t.ID, uuid.NewV4().String()); err != nil {
+	first, err := json.Marshal(e.blank(t, base, ""))
+	if err != nil {
+		return Result{}, err
+	}
+	if err := e.Store.Begin(t.ID, uuid.NewV4().String(), first); err != nil {
 		return Result{}, err
 	}
 	return e.loop(ctx, t, base, "")
@@ -71,6 +82,12 @@ func (e Env) Reject(ctx context.Context, t task.Task, reason string) (Result, er
 	if err := e.check(); err != nil {
 		return Result{}, err
 	}
+	lock, err := e.acquire(t.ID)
+	if err != nil {
+		return Result{}, err
+	}
+	defer lock.Release()
+	e.lock = lock
 	last, err := e.last(t.ID)
 	if err != nil {
 		return Result{}, err
@@ -81,11 +98,23 @@ func (e Env) Reject(ctx context.Context, t task.Task, reason string) (Result, er
 	return e.loop(ctx, t, last.Base, last.Commit)
 }
 
-// Accept는 사람이 확인한 바로 그 커밋을 승인한다.
-func (e Env) Accept(id string) (Result, error) {
+// Accept는 사람이 확인한 바로 그 커밋을 승인한다. commit은 사람이 화면에서 본 커밋이고,
+// 비어 있으면 마지막으로 판정한 커밋이다.
+func (e Env) Accept(id, commit string) (Result, error) {
+	if _, err := e.Store.Get(id); err != nil { // 없는 ID로 잠금 파일을 만들지 않는다
+		return Result{}, err
+	}
+	lock, err := e.acquire(id)
+	if err != nil {
+		return Result{}, err
+	}
+	defer lock.Release()
 	res, err := e.last(id)
 	if err != nil {
 		return Result{}, err
+	}
+	if commit != "" && res.Commit != commit {
+		return Result{}, fmt.Errorf("%s가 화면에 보인 뒤에 다시 판정되었습니다. 새 결과를 확인하고 승인하세요", id)
 	}
 	if res.Status != NeedsHuman {
 		return Result{}, fmt.Errorf("%s는 확인을 기다리는 작업이 아닙니다 (%s)", id, res.Status)
@@ -128,7 +157,7 @@ func (e Env) last(id string) (Result, error) {
 		return Result{}, err
 	}
 	if st.Stage == store.Working {
-		return Result{}, fmt.Errorf("%s는 진행 중입니다. 실행 중인 orio가 없다면 중단된 작업이니 'orio clean %s --force'로 지우세요", id, id)
+		return Result{}, fmt.Errorf("%s는 진행 중입니다. 'orio watch'로 끝나기를 기다리세요. 버리려면 'orio clean %s --force'로 지우세요", id, id)
 	}
 	var res Result
 	if err := json.Unmarshal(st.Result, &res); err != nil {
@@ -139,7 +168,7 @@ func (e Env) last(id string) (Result, error) {
 
 // loop는 구현, 확인, 리뷰를 되풀이한다. prev는 지난번에 판정한 커밋이다.
 func (e Env) loop(ctx context.Context, t task.Task, base, prev string) (Result, error) {
-	res := Result{Task: t.ID, Title: t.Title, Branch: repo.Branch(t.ID), Worktree: e.Repo.Worktree(t.ID), Base: base, Commit: prev}
+	res := e.blank(t, base, prev)
 	for {
 		next, back, err := e.round(ctx, t, base, prev)
 		if err != nil {
@@ -157,6 +186,11 @@ func (e Env) loop(ctx context.Context, t task.Task, base, prev string) (Result, 
 		}
 		prev = res.Commit
 	}
+}
+
+// blank는 아직 판정하지 않은 결과다.
+func (e Env) blank(t task.Task, base, commit string) Result {
+	return Result{Task: t.ID, Title: t.Title, Branch: repo.Branch(t.ID), Worktree: e.Repo.Worktree(t.ID), Base: base, Commit: commit}
 }
 
 func (e Env) finish(res Result) error {
@@ -200,6 +234,9 @@ func (e Env) round(ctx context.Context, t task.Task, base, prev string) (Result,
 		} else {
 			text += "\n" + feedback(mail, t)
 		}
+	}
+	if err := e.Store.SetPhase(t.ID, store.Implementing); err != nil {
+		return Result{}, nil, err
 	}
 	e.Progress(fmt.Sprintf("구현: %s", args[0]))
 	res, err := e.attempt(ctx, t, base, logs, fill(args, "{session}", st.Session), text)
@@ -284,11 +321,14 @@ func (e Env) review(ctx context.Context, t task.Task, res Result, logs string) (
 	if err != nil {
 		return nil, "", err
 	}
+	if err := e.Store.SetPhase(t.ID, store.Reviewing); err != nil {
+		return nil, "", errors.Join(err, remove())
+	}
 	e.Progress(fmt.Sprintf("리뷰: %s", e.Config.Reviewer[0]))
 	timeout := e.timeout(t)
 	runErr := step(ctx, e.Runner, timeout, proc.Cmd{
 		Dir: dir, Args: fill(e.Config.Reviewer, "{schema}", schema, "{prompt}", text),
-		Log: filepath.Join(logs, "review.log"), Out: out,
+		Log: filepath.Join(logs, "review.log"), Out: out, Lock: e.lock,
 	})
 	if err := remove(); err != nil {
 		return nil, "", err

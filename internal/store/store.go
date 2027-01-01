@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"time"
 
 	_ "modernc.org/sqlite" // database/sql 드라이버 등록
 )
@@ -22,6 +23,15 @@ const (
 	Failed   Stage = "failed"
 )
 
+// Phase는 진행 중인 작업이 지금 하는 일이다.
+type Phase string
+
+const (
+	Implementing Phase = "implement"
+	Verifying    Phase = "verify"
+	Reviewing    Phase = "review"
+)
+
 // ErrNotFound는 저장된 작업이 없다는 뜻이다.
 var ErrNotFound = errors.New("저장된 작업이 없습니다")
 
@@ -32,7 +42,10 @@ type Task struct {
 	Session  string          // 구현 에이전트의 세션 ID
 	Attempts int             // 에이전트를 실행한 횟수. 로그 번호로 쓴다
 	Rounds   int             // 사람 없이 되돌려 보낸 횟수
-	Result   json.RawMessage // 마지막 판정. 아직 없으면 비어 있다
+	Result   json.RawMessage // 마지막 판정. 첫 판정 전에는 status가 비어 있다
+	Phase    Phase           // Working일 때만 뜻이 있다
+	Started  time.Time       // 마지막으로 Working이 된 시각
+	Seen     bool            // 사람이 지금 결과를 inbox나 review에서 봤음
 }
 
 // Message는 구현 에이전트에게 전할 메일이다.
@@ -45,7 +58,11 @@ type Message struct {
 // Store는 열린 데이터베이스다.
 type Store struct{ db *sql.DB }
 
-const schema = `
+// migrations는 데이터베이스를 한 단계씩 새 형식으로 바꾼다. 적용한 개수를 user_version에 적는다.
+// 이미 쓰고 있는 파일에도 적용되므로 기존 항목은 고치지 말고 끝에 추가한다.
+var migrations = []string{
+	// user_version을 쓰기 전에 만든 파일에는 이 테이블이 이미 있다.
+	`
 CREATE TABLE IF NOT EXISTS tasks (
 	id         TEXT PRIMARY KEY,
 	stage      TEXT NOT NULL CHECK (stage IN ('working', 'waiting', 'approved', 'failed')),
@@ -62,7 +79,12 @@ CREATE TABLE IF NOT EXISTS messages (
 	body         TEXT NOT NULL,
 	created_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
 	delivered_at TEXT
-) STRICT;`
+) STRICT;`,
+	`
+ALTER TABLE tasks ADD COLUMN phase TEXT NOT NULL DEFAULT '';
+ALTER TABLE tasks ADD COLUMN started_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN seen INTEGER NOT NULL DEFAULT 0;`,
+}
 
 // Open은 path의 데이터베이스를 열고, 없으면 만든다.
 func Open(path string) (*Store, error) {
@@ -75,28 +97,65 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := db.Exec(schema); err != nil {
+	if err := migrate(db); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("%s를 열 수 없습니다: %w", path, err)
 	}
 	return &Store{db}, nil
 }
 
+func migrate(db *sql.DB) error {
+	version := func(q interface {
+		QueryRow(string, ...any) *sql.Row
+	}) (v int, err error) {
+		err = q.QueryRow(`PRAGMA user_version`).Scan(&v)
+		if err == nil && v > len(migrations) {
+			err = errors.New("더 새로운 orio가 만든 파일입니다. orio를 업데이트하세요")
+		}
+		return v, err
+	}
+	// 대부분은 이미 최신이므로 쓰기 잠금을 잡지 않고 끝낸다.
+	if v, err := version(db); err != nil || v == len(migrations) {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	v, err := version(tx) // 기다리는 동안 다른 orio가 바꿨을 수 있다
+	if err != nil {
+		return err
+	}
+	for _, m := range migrations[v:] {
+		if _, err := tx.Exec(m); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, len(migrations))); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // Close는 데이터베이스를 닫는다.
 func (s *Store) Close() error { return s.db.Close() }
 
-// Begin은 새 작업을 Working으로 등록한다.
-func (s *Store) Begin(id, session string) error {
-	_, err := s.db.Exec(`INSERT INTO tasks (id, stage, session) VALUES (?, ?, ?)`, id, Working, session)
+// Begin은 새 작업을 Working으로 등록한다. result는 중단되었을 때 이어 가는 데 필요한 정보다.
+func (s *Store) Begin(id, session string, result json.RawMessage) error {
+	_, err := s.db.Exec(`INSERT INTO tasks (id, stage, session, result, started_at) VALUES (?, ?, ?, ?, unixepoch())`,
+		id, Working, session, string(result))
 	return err
 }
 
-const columns = `SELECT id, stage, session, attempts, rounds, result FROM tasks`
+const columns = `SELECT id, stage, session, attempts, rounds, result, phase, started_at, seen FROM tasks`
 
 func scan(row interface{ Scan(...any) error }) (Task, error) {
 	var t Task
 	var result string
-	err := row.Scan(&t.ID, &t.Stage, &t.Session, &t.Attempts, &t.Rounds, &result)
+	var started int64
+	err := row.Scan(&t.ID, &t.Stage, &t.Session, &t.Attempts, &t.Rounds, &result, &t.Phase, &started, &t.Seen)
+	t.Started = time.Unix(started, 0)
 	if result != "" {
 		t.Result = json.RawMessage(result)
 	}
@@ -136,15 +195,26 @@ func (s *Store) Attempt(id string) (n int, err error) {
 	return n, err
 }
 
+// SetPhase는 진행 중인 작업이 지금 하는 일을 적는다.
+func (s *Store) SetPhase(id string, p Phase) error {
+	return moved(s.db.Exec(`UPDATE tasks SET phase = ? WHERE id = ? AND stage = ?`, p, id, Working))
+}
+
+// MarkSeen은 사람이 끝난 작업의 결과를 봤다고 적는다. 다시 판정되면 지워진다.
+func (s *Store) MarkSeen(id string) error {
+	_, err := s.db.Exec(`UPDATE tasks SET seen = 1 WHERE id = ? AND stage <> ? AND seen = 0`, id, Working)
+	return err
+}
+
 // Finish는 진행 중인 작업의 판정을 저장하고 다음 단계로 넘긴다.
 func (s *Store) Finish(id string, stage Stage, result json.RawMessage) error {
-	return moved(s.db.Exec(`UPDATE tasks SET stage = ?, result = ?, updated_at = CURRENT_TIMESTAMP
+	return moved(s.db.Exec(`UPDATE tasks SET stage = ?, result = ?, seen = 0, updated_at = CURRENT_TIMESTAMP
 		WHERE id = ? AND stage = ?`, stage, string(result), id, Working))
 }
 
 // Approve는 사람을 기다리던 작업을 승인한다.
 func (s *Store) Approve(id string, result json.RawMessage) error {
-	return moved(s.db.Exec(`UPDATE tasks SET stage = ?, result = ?, updated_at = CURRENT_TIMESTAMP
+	return moved(s.db.Exec(`UPDATE tasks SET stage = ?, result = ?, seen = 1, updated_at = CURRENT_TIMESTAMP
 		WHERE id = ? AND stage = ?`, Approved, string(result), id, Waiting))
 }
 
@@ -156,7 +226,7 @@ func (s *Store) SendBack(id string, m Message) error {
 
 // Reopen은 끝난 작업에 사람의 메일을 남기고 다시 진행시킨다. 되돌린 횟수는 0부터 센다.
 func (s *Store) Reopen(id string, m Message) error {
-	return s.send(id, m, `UPDATE tasks SET stage = 'working', rounds = 0, updated_at = CURRENT_TIMESTAMP
+	return s.send(id, m, `UPDATE tasks SET stage = 'working', rounds = 0, phase = '', started_at = unixepoch(), updated_at = CURRENT_TIMESTAMP
 		WHERE id = ? AND stage <> 'working'`)
 }
 

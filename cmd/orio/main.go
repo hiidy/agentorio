@@ -118,6 +118,15 @@ func command(ctx context.Context, dir, name string, vals []string, asJSON, force
 	}
 	defer st.Close()
 
+	env := run.Env{Repo: r, Store: st, Runner: proc.Local{}, Progress: func(msg string) {
+		fmt.Fprintf(stderr, "[%s] %s\n", vals[0], msg)
+	}}
+	// 저장된 결과가 깨져 있어도 clean --force로는 지울 수 있어야 한다.
+	if name != "clean" || !force {
+		if err := env.Recover(); err != nil {
+			return 0, err
+		}
+	}
 	switch name {
 	case "inbox":
 		return 0, inbox(stdout, r, st, asJSON)
@@ -125,12 +134,9 @@ func command(ctx context.Context, dir, name string, vals []string, asJSON, force
 		return 0, clean(stdout, r, st, vals[0], force)
 	}
 
-	env := run.Env{Repo: r, Store: st, Runner: proc.Local{}, Progress: func(msg string) {
-		fmt.Fprintf(stderr, "[%s] %s\n", vals[0], msg)
-	}}
 	var res run.Result
 	if name == "accept" {
-		res, err = env.Accept(vals[0])
+		res, err = env.Accept(vals[0], "")
 	} else {
 		var t task.Task
 		if t, err = task.Load(r.Root, vals[0]); err != nil {

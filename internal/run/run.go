@@ -15,6 +15,7 @@ import (
 	"github.com/hiidy/agentorio/internal/proc"
 	"github.com/hiidy/agentorio/internal/repo"
 	"github.com/hiidy/agentorio/internal/review"
+	"github.com/hiidy/agentorio/internal/store"
 	"github.com/hiidy/agentorio/internal/task"
 )
 
@@ -52,8 +53,8 @@ type Result struct {
 // attempt는 에이전트를 한 번 실행하고 변경과 verify를 확인한다. 작업이 실패한 것은
 // Result로, 판정 자체를 할 수 없는 문제는 error로 돌려준다.
 func (e Env) attempt(ctx context.Context, t task.Task, base, logs string, args []string, prompt string) (Result, error) {
-	timeout, wt := e.timeout(t), e.Repo.Worktree(t.ID)
-	res := Result{Task: t.ID, Title: t.Title, Branch: repo.Branch(t.ID), Worktree: wt, Base: base}
+	timeout, res := e.timeout(t), e.blank(t, base, "")
+	wt := res.Worktree
 	fail := func(s Status, format string, args ...any) (Result, error) {
 		res.Status, res.Reason = s, fmt.Sprintf(format, args...)
 		return res, nil
@@ -65,7 +66,7 @@ func (e Env) attempt(ctx context.Context, t task.Task, base, logs string, args [
 		return res, err
 	}
 	res.Log = filepath.Join(logs, "agent.log")
-	err := step(ctx, e.Runner, timeout, proc.Cmd{Dir: wt, Args: args, Stdin: promptPath, Log: res.Log})
+	err := step(ctx, e.Runner, timeout, proc.Cmd{Dir: wt, Args: args, Stdin: promptPath, Log: res.Log, Lock: e.lock})
 	var exit *exec.ExitError
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
@@ -116,8 +117,11 @@ func (e Env) attempt(ctx context.Context, t task.Task, base, logs string, args [
 	}
 
 	// 3. 검증. 명령은 원래 저장소의 작업 파일에서 읽었으므로 에이전트가 바꿀 수 없다.
+	if err := e.Store.SetPhase(t.ID, store.Verifying); err != nil {
+		return res, err
+	}
 	res.Log = filepath.Join(logs, "verify.log")
-	err = step(ctx, e.Runner, timeout, proc.Cmd{Dir: wt, Args: []string{"sh", "-c", t.Verify}, Log: res.Log})
+	err = step(ctx, e.Runner, timeout, proc.Cmd{Dir: wt, Args: []string{"sh", "-c", t.Verify}, Log: res.Log, Lock: e.lock})
 	// verify가 만든 파일이 다음 커밋에 섞이지 않게 한다. 에이전트의 변경은 이미 커밋했다.
 	if err := repo.Restore(wt); err != nil {
 		return res, err
