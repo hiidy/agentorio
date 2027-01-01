@@ -329,3 +329,30 @@ func TestRecover(t *testing.T) {
 		t.Errorf("%+v, %v", res, err)
 	}
 }
+
+// 에이전트가 오류로 끝나면 의견을 읽었는지 알 수 없으므로 다음 실행에 다시 전해야 한다.
+func TestFailedAgentGetsMailAgain(t *testing.T) {
+	for name, tt := range map[string]struct {
+		broken string
+		want   Status
+	}{
+		"오류":    {"exit 1", AgentFailed},
+		"시간 초과": {"sleep 60", TimedOut},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, config.Config{Worker: sh("echo two > a.txt"), Resume: sh(tt.broken), Timeout: 2 * time.Second})
+			start(t, e, fixIt, NeedsHuman)
+			reject := func(reason, resume string, want Status) {
+				t.Helper()
+				e.Config.Resume = sh(resume)
+				if res, err := e.Reject(t.Context(), fixIt, reason); err != nil || res.Status != want {
+					t.Fatalf("%s: %+v, %v", reason, res, err)
+				}
+			}
+			reject("첫_의견", tt.broken, tt.want)
+			reject("둘째_의견", `p=$(cat); case "$p" in *첫_의견*둘째_의견*) echo 3 >> a.txt;; *) exit 1;; esac`, NeedsHuman)
+			// 끝까지 실행된 에이전트에게 전한 의견은 되풀이하지 않는다.
+			reject("셋째_의견", `p=$(cat); case "$p" in *첫_의견*|*둘째_의견*) exit 1;; esac; echo 4 >> a.txt`, NeedsHuman)
+		})
+	}
+}

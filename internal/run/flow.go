@@ -239,14 +239,11 @@ func (e Env) round(ctx context.Context, t task.Task, base, prev string) (Result,
 		return Result{}, nil, err
 	}
 	e.Progress(fmt.Sprintf("구현: %s", args[0]))
-	res, err := e.attempt(ctx, t, base, logs, fill(args, "{session}", st.Session), text)
+	res, err := e.attempt(ctx, t, base, logs, fill(args, "{session}", st.Session), text, mail)
 	if err != nil {
 		return Result{}, nil, err
 	}
 	res.Rounds = st.Rounds
-	if err := e.Store.Delivered(mail); err != nil {
-		return Result{}, nil, err
-	}
 	canFix := st.Rounds < MaxRounds
 
 	if res.Status == VerifyFailed && canFix {

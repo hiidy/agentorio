@@ -51,8 +51,8 @@ type Result struct {
 }
 
 // attempt는 에이전트를 한 번 실행하고 변경과 verify를 확인한다. 작업이 실패한 것은
-// Result로, 판정 자체를 할 수 없는 문제는 error로 돌려준다.
-func (e Env) attempt(ctx context.Context, t task.Task, base, logs string, args []string, prompt string) (Result, error) {
+// Result로, 판정 자체를 할 수 없는 문제는 error로 돌려준다. mail은 prompt에 넣은 메일이다.
+func (e Env) attempt(ctx context.Context, t task.Task, base, logs string, args []string, prompt string, mail []store.Message) (Result, error) {
 	timeout, res := e.timeout(t), e.blank(t, base, "")
 	wt := res.Worktree
 	fail := func(s Status, format string, args ...any) (Result, error) {
@@ -74,6 +74,10 @@ func (e Env) attempt(ctx context.Context, t task.Task, base, logs string, args [
 	case errors.As(err, &exit):
 		return fail(AgentFailed, "에이전트가 오류로 끝났습니다 (%s)", exit)
 	case err != nil:
+		return res, err
+	}
+	// 오류나 시간 초과로 끝났으면 메일을 읽었는지 알 수 없다. 남겨 두면 다음 실행에 다시 전한다.
+	if err := e.Store.Delivered(mail); err != nil {
 		return res, err
 	}
 
